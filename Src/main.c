@@ -2,6 +2,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
+#include "semphr.h"
 
 /* ---------- RCC ---------- */
 #define RCC_AHB1ENR   (*(volatile uint32_t*)0x40023830U)
@@ -64,6 +65,8 @@ typedef struct {
 } sample_t;
 
 QueueHandle_t q_data;
+SemaphoreHandle_t s_data;
+
 
 volatile uint32_t i2c_errors = 0;   // сколько раз I2C сбоил
 
@@ -331,8 +334,7 @@ void task_sensor(void *arg) {
 			i2c_recover();
 		}
 
-		if(ok == 1)
-		{
+		if (ok == 1) {
 			xQueueSend(q_data, &s, 0);
 		}
 		vTaskDelayUntil(&last, pdMS_TO_TICKS(10));
@@ -344,6 +346,7 @@ void task_consumer(void *arg) {
 	sample_t r;
 	for (;;) {
 		xQueueReceive(q_data, &r, portMAX_DELAY);
+		xSemaphoreTake(s_data , portMAX_DELAY);
 		uart_send_string("t=");
 		uart_send_int((int32_t) r.t);
 		uart_send_string(" ax=");
@@ -355,6 +358,17 @@ void task_consumer(void *arg) {
 		uart_send_string(" err=");
 		uart_send_int((int32_t) i2c_errors);
 		uart_send_string("\r\n");
+		xSemaphoreGive(s_data);
+	}
+}
+
+void task_health(void *arg) {
+	(void) arg;
+	for (;;) {
+		xSemaphoreTake(s_data , portMAX_DELAY);
+		uart_send_string("### HEALTH OK ###\r\n");
+		xSemaphoreGive(s_data);
+		vTaskDelay(pdMS_TO_TICKS(300));
 	}
 }
 
@@ -405,12 +419,16 @@ int main(void) {
 
 	/* ---- очередь и задачи ---- */
 	q_data = xQueueCreate(5, sizeof(sample_t));
+	s_data = xSemaphoreCreateMutex();
+
+
 
 	xTaskCreate(task_led, "led", configMINIMAL_STACK_SIZE * 2, NULL, 1, NULL);
 	xTaskCreate(task_sensor, "sensor", configMINIMAL_STACK_SIZE * 2, NULL, 3,
-			NULL);
+	NULL);
 	xTaskCreate(task_consumer, "consumer", configMINIMAL_STACK_SIZE * 2, NULL,
 			1, NULL);
+	xTaskCreate(task_health, "health" , configMINIMAL_STACK_SIZE * 2 , NULL ,2, NULL);
 
 	vTaskStartScheduler();
 	while (1) {
