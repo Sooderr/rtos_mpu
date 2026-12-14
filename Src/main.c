@@ -8,6 +8,21 @@
 #define RCC_AHB1ENR   (*(volatile uint32_t*)0x40023830U)
 #define RCC_APB1ENR   (*(volatile uint32_t*)0x40023840U)
 
+/* ---------- RCC (APB2) ---------- */
+#define RCC_APB2ENR     (*(volatile uint32_t*)0x40023844U)
+
+/* ---------- SYSCFG ---------- */
+#define SYSCFG_EXTICR4  (*(volatile uint32_t*)0x40013814U)
+
+/* ---------- EXTI ---------- */
+#define EXTI_IMR        (*(volatile uint32_t*)0x40013C00U)
+#define EXTI_FTSR       (*(volatile uint32_t*)0x40013C0CU)
+#define EXTI_PR         (*(volatile uint32_t*)0x40013C14U)
+
+/* ---------- NVIC ---------- */
+#define NVIC_ISER1      (*(volatile uint32_t*)0xE000E104U)
+#define NVIC_IPR40      (*(volatile uint8_t*) 0xE000E428U)   // байт приоритета прерывания 40
+
 /* ---------- GPIOA: LED (PA5), USART2 TX (PA2) ---------- */
 #define GPIOA_MODER   (*(volatile uint32_t*)0x40020000U)
 #define GPIOA_ODR     (*(volatile uint32_t*)0x40020014U)
@@ -66,7 +81,7 @@ typedef struct {
 
 QueueHandle_t q_data;
 SemaphoreHandle_t s_data;
-
+SemaphoreHandle_t btn_sem;
 
 volatile uint32_t i2c_errors = 0;   // сколько раз I2C сбоил
 
@@ -346,7 +361,7 @@ void task_consumer(void *arg) {
 	sample_t r;
 	for (;;) {
 		xQueueReceive(q_data, &r, portMAX_DELAY);
-		xSemaphoreTake(s_data , portMAX_DELAY);
+		xSemaphoreTake(s_data, portMAX_DELAY);
 		uart_send_string("t=");
 		uart_send_int((int32_t) r.t);
 		uart_send_string(" ax=");
@@ -365,11 +380,29 @@ void task_consumer(void *arg) {
 void task_health(void *arg) {
 	(void) arg;
 	for (;;) {
-		xSemaphoreTake(s_data , portMAX_DELAY);
+		xSemaphoreTake(s_data, portMAX_DELAY);
 		uart_send_string("### HEALTH OK ###\r\n");
 		xSemaphoreGive(s_data);
 		vTaskDelay(pdMS_TO_TICKS(300));
 	}
+}
+
+void task_button(void *arg) {
+	(void) arg;
+	for (;;) {
+		xSemaphoreTake(btn_sem, portMAX_DELAY);
+		xSemaphoreTake(s_data, portMAX_DELAY);
+		uart_send_string("### BUTTON ###\r\n");
+		xSemaphoreGive(s_data);
+	}
+}
+
+void EXTI15_10_IRQHandler(void) {
+
+	EXTI_PR = (1U << 13);
+	BaseType_t woken = pdFALSE;
+	xSemaphoreGiveFromISR(btn_sem, &woken);
+	portYIELD_FROM_ISR(woken);
 }
 
 int main(void) {
@@ -378,6 +411,22 @@ int main(void) {
 	RCC_AHB1ENR |= (1U << 1);        // GPIOB
 	RCC_APB1ENR |= (1U << 17);       // USART2
 	RCC_APB1ENR |= (1U << 21);       // I2C1
+	RCC_AHB1ENR |= (1U << 2); // GPIOC
+	RCC_APB2ENR |= (1U << 14); // SYSCFG
+
+	/* ---- EXTI13 ---- */
+
+	SYSCFG_EXTICR4 &= ~(0xFU << 4);
+	SYSCFG_EXTICR4 |= (2U << 4);
+
+	EXTI_IMR |= (1U << 13);
+	EXTI_FTSR |= (1U << 13);
+
+	/* ---- NVIC ---- */
+
+	btn_sem = xSemaphoreCreateBinary();
+	NVIC_IPR40 = 0x60U;
+	NVIC_ISER1 |= (1U << 8);   // прерывание 40 = EXTI15_10
 
 	/* ---- LED PA5 ---- */
 	GPIOA_MODER &= ~(3U << 10);
@@ -421,14 +470,15 @@ int main(void) {
 	q_data = xQueueCreate(5, sizeof(sample_t));
 	s_data = xSemaphoreCreateMutex();
 
-
-
 	xTaskCreate(task_led, "led", configMINIMAL_STACK_SIZE * 2, NULL, 1, NULL);
 	xTaskCreate(task_sensor, "sensor", configMINIMAL_STACK_SIZE * 2, NULL, 3,
 	NULL);
 	xTaskCreate(task_consumer, "consumer", configMINIMAL_STACK_SIZE * 2, NULL,
 			1, NULL);
-	xTaskCreate(task_health, "health" , configMINIMAL_STACK_SIZE * 2 , NULL ,2, NULL);
+	xTaskCreate(task_health, "health", configMINIMAL_STACK_SIZE * 2, NULL, 2,
+	NULL);
+	xTaskCreate(task_button, "button", configMINIMAL_STACK_SIZE * 2, NULL, 2,
+	NULL);
 
 	vTaskStartScheduler();
 	while (1) {
