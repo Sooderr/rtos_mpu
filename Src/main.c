@@ -88,6 +88,7 @@ TimerHandle_t sensor_wd;
 
 volatile uint32_t i2c_errors = 0;   // сколько раз I2C сбоил
 volatile uint32_t sensor_lost = 0;
+volatile uint32_t idle_count = 0;   // сколько раз крутилась задача Idle
 
 /* ---------- ожидания с тайм-аутом ---------- */
 
@@ -433,6 +434,13 @@ void led_timer_cb(TimerHandle_t t) {
 void sensor_wd_cb(TimerHandle_t t) {
 	(void) t;
 	sensor_lost = 1;
+}
+
+
+void vApplicationIdleHook(void)
+{
+	//__asm volatile ("wfi");      // спать до любого прерывания
+	idle_count++;
 }
 
 int main(void) {

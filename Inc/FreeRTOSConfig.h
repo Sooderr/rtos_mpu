@@ -11,7 +11,7 @@
 #define configMAX_PRIORITIES                5            /* приоритеты 0..4 */
 #define configMINIMAL_STACK_SIZE            128          /* в словах (×4 байта) = 512 байт */
 #define configMAX_TASK_NAME_LEN             16
-#define configUSE_IDLE_HOOK                 0
+#define configUSE_IDLE_HOOK                 1            /* вызывать vApplicationIdleHook → сон WFI */
 #define configUSE_TICK_HOOK                 0
 
 /* ---- Память ---- */
