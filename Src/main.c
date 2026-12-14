@@ -3,6 +3,7 @@
 #include "task.h"
 #include "queue.h"
 #include "semphr.h"
+#include "timers.h"
 
 /* ---------- RCC ---------- */
 #define RCC_AHB1ENR   (*(volatile uint32_t*)0x40023830U)
@@ -82,8 +83,11 @@ typedef struct {
 QueueHandle_t q_data;
 SemaphoreHandle_t s_data;
 SemaphoreHandle_t btn_sem;
+TimerHandle_t led_timer;
+TimerHandle_t sensor_wd;
 
 volatile uint32_t i2c_errors = 0;   // сколько раз I2C сбоил
+volatile uint32_t sensor_lost = 0;
 
 /* ---------- ожидания с тайм-аутом ---------- */
 
@@ -300,14 +304,6 @@ void uart_send_int(int32_t n) {
 }
 
 /* ---------- задачи ---------- */
-void task_led(void *arg) {
-	(void) arg;
-	for (;;) {
-		GPIOA_ODR ^= (1U << 5);
-		vTaskDelay(pdMS_TO_TICKS(500));
-	}
-}
-
 void task_sensor(void *arg) {
 	(void) arg;
 	TickType_t last = (xTaskGetTickCount());
@@ -326,31 +322,45 @@ void task_sensor(void *arg) {
 			i2c_errors++;
 			i2c_recover();
 		}
-
-		uint8_t yh = 0;
-		uint8_t yl = 0;
-		if (i2c_read_reg(MPU_ADDR, ACCEL_YOUT_H, &yh) == 0
-				&& i2c_read_reg(MPU_ADDR, ACCEL_YOUT_L, &yl) == 0) {
-			s.ay = (int16_t) ((yh << 8) | yl);
-		} else {
-			ok = 0;
-			i2c_errors++;
-			i2c_recover();
+		if (ok == 1) {
+			uint8_t yh = 0;
+			uint8_t yl = 0;
+			if (i2c_read_reg(MPU_ADDR, ACCEL_YOUT_H, &yh) == 0
+					&& i2c_read_reg(MPU_ADDR, ACCEL_YOUT_L, &yl) == 0) {
+				s.ay = (int16_t) ((yh << 8) | yl);
+			} else {
+				ok = 0;
+				i2c_errors++;
+				i2c_recover();
+			}
 		}
 
-		uint8_t zh = 0;
-		uint8_t zl = 0;
-		if (i2c_read_reg(MPU_ADDR, ACCEL_ZOUT_H, &zh) == 0
-				&& i2c_read_reg(MPU_ADDR, ACCEL_ZOUT_L, &zl) == 0) {
-			s.az = (int16_t) ((zh << 8) | zl);
-		} else {
+		if (ok == 1) {
+			uint8_t zh = 0;
+			uint8_t zl = 0;
+			if (i2c_read_reg(MPU_ADDR, ACCEL_ZOUT_H, &zh) == 0
+					&& i2c_read_reg(MPU_ADDR, ACCEL_ZOUT_L, &zl) == 0) {
+				s.az = (int16_t) ((zh << 8) | zl);
+			} else {
+				ok = 0;
+				i2c_errors++;
+				i2c_recover();
+			}
+		}
+
+		if (ok == 1 && s.ax == 0 && s.ay == 0 && s.az == 0) {
 			ok = 0;
 			i2c_errors++;
 			i2c_recover();
 		}
 
 		if (ok == 1) {
+			xTimerReset(sensor_wd, 0);
+			sensor_lost = 0;
 			xQueueSend(q_data, &s, 0);
+		} else {
+			vTaskDelay(pdMS_TO_TICKS(200)); // сбой: отдохнуть 200 мс, дать поработать другим
+			last = xTaskGetTickCount(); // начать расписание заново
 		}
 		vTaskDelayUntil(&last, pdMS_TO_TICKS(10));
 	}
@@ -381,7 +391,15 @@ void task_health(void *arg) {
 	(void) arg;
 	for (;;) {
 		xSemaphoreTake(s_data, portMAX_DELAY);
-		uart_send_string("### HEALTH OK ###\r\n");
+		if (sensor_lost == 1) {
+			uart_send_string("\033[31m");                // красный
+			uart_send_string("### SENSOR LOST ###\r\n");
+
+		} else {
+			uart_send_string("\033[32m");                // зелёный
+			uart_send_string("### HEALTH OK ###\r\n");
+		}
+		uart_send_string("\033[0m");                 // сброс
 		xSemaphoreGive(s_data);
 		vTaskDelay(pdMS_TO_TICKS(300));
 	}
@@ -392,7 +410,9 @@ void task_button(void *arg) {
 	for (;;) {
 		xSemaphoreTake(btn_sem, portMAX_DELAY);
 		xSemaphoreTake(s_data, portMAX_DELAY);
+		uart_send_string("\033[33m");                // жёлтый
 		uart_send_string("### BUTTON ###\r\n");
+		uart_send_string("\033[0m");                 // сброс
 		xSemaphoreGive(s_data);
 	}
 }
@@ -403,6 +423,16 @@ void EXTI15_10_IRQHandler(void) {
 	BaseType_t woken = pdFALSE;
 	xSemaphoreGiveFromISR(btn_sem, &woken);
 	portYIELD_FROM_ISR(woken);
+}
+
+void led_timer_cb(TimerHandle_t t) {
+	(void) t;
+	GPIOA_ODR ^= (1U << 5);
+}
+
+void sensor_wd_cb(TimerHandle_t t) {
+	(void) t;
+	sensor_lost = 1;
 }
 
 int main(void) {
@@ -469,8 +499,11 @@ int main(void) {
 	/* ---- очередь и задачи ---- */
 	q_data = xQueueCreate(5, sizeof(sample_t));
 	s_data = xSemaphoreCreateMutex();
+	led_timer = xTimerCreate("led", pdMS_TO_TICKS(500), pdTRUE, NULL,
+			led_timer_cb);
+	sensor_wd = xTimerCreate("sensor_wd", pdMS_TO_TICKS(100), pdFALSE, NULL,
+			sensor_wd_cb);
 
-	xTaskCreate(task_led, "led", configMINIMAL_STACK_SIZE * 2, NULL, 1, NULL);
 	xTaskCreate(task_sensor, "sensor", configMINIMAL_STACK_SIZE * 2, NULL, 3,
 	NULL);
 	xTaskCreate(task_consumer, "consumer", configMINIMAL_STACK_SIZE * 2, NULL,
@@ -479,7 +512,8 @@ int main(void) {
 	NULL);
 	xTaskCreate(task_button, "button", configMINIMAL_STACK_SIZE * 2, NULL, 2,
 	NULL);
-
+	xTimerStart(led_timer, 0);
+	xTimerStart(sensor_wd, 0);
 	vTaskStartScheduler();
 	while (1) {
 	}
