@@ -439,7 +439,7 @@ void sensor_wd_cb(TimerHandle_t t) {
 
 void vApplicationIdleHook(void)
 {
-	//__asm volatile ("wfi");      // спать до любого прерывания
+     // спать до любого прерывания
 	idle_count++;
 }
 
