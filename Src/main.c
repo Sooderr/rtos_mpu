@@ -51,6 +51,17 @@
 #define I2C1_CCR      (*(volatile uint32_t*)0x4000541CU)
 #define I2C1_TRISE    (*(volatile uint32_t*)0x40005420U)
 
+// IWDG
+
+#define IWDG_KR (*(volatile uint32_t*)0x40003000U)
+#define IWDG_PR (*(volatile uint32_t*)0x40003004U)
+#define IWDG_RLR (*(volatile uint32_t*)0x40003008U)
+#define IWDG_SR (*(volatile uint32_t*)0x4000300CU)
+#define DBGMCU_APB1_FZ (*(volatile uint32_t*)0xE0042008U)
+
+//
+#define RCC_CSR (*(volatile uint32_t*)0x40023874U)
+
 #define I2C_TIMEOUT   100000U   // сколько раз проверять флаг, прежде чем сдаться
 
 /* ---------- MPU6050 ---------- */
@@ -87,6 +98,7 @@ TimerHandle_t led_timer;
 TimerHandle_t sensor_wd;
 
 volatile uint32_t i2c_errors = 0;   // сколько раз I2C сбоил
+const char *reset_cause = "UNKNOWN";
 volatile uint32_t sensor_lost = 0;
 volatile uint32_t idle_count = 0;   // сколько раз крутилась задача Idle
 
@@ -390,19 +402,29 @@ void task_consumer(void *arg) {
 
 void task_health(void *arg) {
 	(void) arg;
+	uint32_t idle_prev = 0;             // idle_count на момент прошлого доклада
 	for (;;) {
+		uint32_t idle_now = idle_count;              // снимок счётчика
 		xSemaphoreTake(s_data, portMAX_DELAY);
 		if (sensor_lost == 1) {
-			uart_send_string("\033[31m");                // красный
-			uart_send_string("### SENSOR LOST ###\r\n");
-
+			uart_send_string("\033[31m");            // красный
+			uart_send_string("### SENSOR LOST ###");
 		} else {
-			uart_send_string("\033[32m");                // зелёный
-			uart_send_string("### HEALTH OK ###\r\n");
+			uart_send_string("\033[32m");            // зелёный
+			uart_send_string("### HEALTH OK ###  ");
 		}
-		uart_send_string("\033[0m");                 // сброс
+		uart_send_string("  err=");
+		uart_send_int((int32_t) i2c_errors);  // всего сбоев с момента включения
+		uart_send_string("  idle=");
+		uart_send_int((int32_t) (idle_now - idle_prev)); // пробуждений Idle за 0.3 с
+		uart_send_string("\033[0m"); // сброс цвета
+		uart_send_string("  rst=");
+		uart_send_string(reset_cause);
+		uart_send_string("\r\n");
 		xSemaphoreGive(s_data);
+		idle_prev = idle_now;
 		vTaskDelay(pdMS_TO_TICKS(300));
+		IWDG_KR = 0xAAAA;
 	}
 }
 
@@ -413,8 +435,13 @@ void task_button(void *arg) {
 		xSemaphoreTake(s_data, portMAX_DELAY);
 		uart_send_string("\033[33m");                // жёлтый
 		uart_send_string("### BUTTON ###\r\n");
-		uart_send_string("\033[0m");                 // сброс
-		xSemaphoreGive(s_data);
+		uart_send_string("\033[0m");     // сброс
+		uart_send_string("\033[31m");                // красный
+		uart_send_string("### HANG ###\r\n");
+		uart_send_string("\033[0m");     // сброс
+		taskDISABLE_INTERRUPTS();
+		for (;;) {
+		}
 	}
 }
 
@@ -436,10 +463,8 @@ void sensor_wd_cb(TimerHandle_t t) {
 	sensor_lost = 1;
 }
 
-
-void vApplicationIdleHook(void)
-{
-     // спать до любого прерывания
+void vApplicationIdleHook(void) {
+	// спать до любого прерывания
 	idle_count++;
 }
 
@@ -504,6 +529,30 @@ int main(void) {
 
 	uart_send_string("rtos_mpu ready\r\n");
 
+	uint32_t csr = RCC_CSR;
+
+	uart_send_string("reset: ");
+	if ((csr & (1U << 29)) != 0) {          // IWDG — сторож
+		uart_send_string("\033[31m");       // красный
+		uart_send_string("IWDG");
+		reset_cause = "IWDG";
+		uart_send_string("\033[0m");        // сброс цвета
+	} else if ((csr & (1U << 28)) != 0) {   // программный сброс
+		uart_send_string("SOFTWARE");
+		reset_cause = "SOFTWARE";
+	} else if ((csr & (1U << 27)) != 0) {   // включение питания
+		uart_send_string("POWER ON");
+		reset_cause = "POWER ON";
+	} else if ((csr & (1U << 26)) != 0) {   // чёрная кнопка RESET
+		uart_send_string("PIN");
+		reset_cause = "PIN";
+	} else {
+		uart_send_string("UNKNOWN");
+	}
+	uart_send_string("\r\n");
+
+	RCC_CSR |= (1U << 24);
+
 	/* ---- очередь и задачи ---- */
 	q_data = xQueueCreate(5, sizeof(sample_t));
 	s_data = xSemaphoreCreateMutex();
@@ -522,7 +571,19 @@ int main(void) {
 	NULL);
 	xTimerStart(led_timer, 0);
 	xTimerStart(sensor_wd, 0);
+
+	/* ---- IWDG: аппаратный сторож ~1 с ---- */
+	DBGMCU_APB1_FZ |= (1U << 12);   // заморозка при паузе отладчика
+	IWDG_KR = 0xCCCC;              // открыть PR и RLR
+	IWDG_KR = 0x5555;
+	IWDG_PR = 3;                    // /32 → 1 отсчёт = 1 мс
+	IWDG_RLR = 999;                 // ~1000 мс
+	while (IWDG_SR != 0) {          // ждать, пока значения запишутся
+	}
+	IWDG_KR = 0xAAAA;               // первый пинок
+
 	vTaskStartScheduler();
+
 	while (1) {
 	}
 }
