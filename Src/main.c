@@ -101,6 +101,8 @@ volatile uint32_t i2c_errors = 0;   // сколько раз I2C сбоил
 const char *reset_cause = "UNKNOWN";
 volatile uint32_t sensor_lost = 0;
 volatile uint32_t idle_count = 0;   // сколько раз крутилась задача Idle
+volatile uint32_t sensor_beat = 0;
+volatile uint32_t freeze_sensor = 0;
 
 /* ---------- ожидания с тайм-аутом ---------- */
 
@@ -322,6 +324,9 @@ void task_sensor(void *arg) {
 	TickType_t last = (xTaskGetTickCount());
 	sample_t s;
 	for (;;) {
+		if (freeze_sensor == 1) {
+			vTaskSuspend(NULL);
+		}
 		s.t = (xTaskGetTickCount());
 
 		uint32_t ok = 1;
@@ -375,6 +380,7 @@ void task_sensor(void *arg) {
 			vTaskDelay(pdMS_TO_TICKS(200)); // сбой: отдохнуть 200 мс, дать поработать другим
 			last = xTaskGetTickCount(); // начать расписание заново
 		}
+		sensor_beat++;
 		vTaskDelayUntil(&last, pdMS_TO_TICKS(10));
 	}
 }
@@ -403,6 +409,7 @@ void task_consumer(void *arg) {
 void task_health(void *arg) {
 	(void) arg;
 	uint32_t idle_prev = 0;             // idle_count на момент прошлого доклада
+	uint32_t beat_prev = 0;
 	for (;;) {
 		uint32_t idle_now = idle_count;              // снимок счётчика
 		xSemaphoreTake(s_data, portMAX_DELAY);
@@ -424,7 +431,11 @@ void task_health(void *arg) {
 		xSemaphoreGive(s_data);
 		idle_prev = idle_now;
 		vTaskDelay(pdMS_TO_TICKS(300));
-		IWDG_KR = 0xAAAA;
+		uint32_t beat_now = sensor_beat;
+		if (beat_now != beat_prev) {
+			IWDG_KR = 0xAAAA;
+		}
+		beat_prev = beat_now;
 	}
 }
 
@@ -436,12 +447,11 @@ void task_button(void *arg) {
 		uart_send_string("\033[33m");                // жёлтый
 		uart_send_string("### BUTTON ###\r\n");
 		uart_send_string("\033[0m");     // сброс
-		uart_send_string("\033[31m");                // красный
-		uart_send_string("### HANG ###\r\n");
+		uart_send_string("\033[33m");                // жёлтый
+		uart_send_string("### FREEZE SENSOR ###\r\n");
 		uart_send_string("\033[0m");     // сброс
-		taskDISABLE_INTERRUPTS();
-		for (;;) {
-		}
+		freeze_sensor = 1;
+		xSemaphoreGive(s_data);
 	}
 }
 
